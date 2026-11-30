@@ -10,15 +10,14 @@ secret stays in the caller's private repo and is passed at runtime.
 
 ### `ci-pnpm.yml`
 
-pnpm/Turbo monorepo CI on Blacksmith: secrets scan (gitleaks binary), static
-checks (lint + format + type-check + knip, one install, Turbo cache), Postgres
-test, and build.
+pnpm/Turbo monorepo CI on Blacksmith, in one job (Blacksmith bills each job
+rounded up to the minute): secrets scan (gitleaks binary), lint, format,
+type-check, knip, Postgres test and build, one install, Turbo cache. Every check
+runs even after an earlier one fails.
 
 ```yaml
 name: CI
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -28,6 +27,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   ci:
+    # The Dependabot batch routine re-runs CI on its own batch PR.
+    if: github.actor != 'dependabot[bot]'
     uses: pgsereno/workflows/.github/workflows/ci-pnpm.yml@main
     # Optional overrides for repos that drift from the template:
     # with:
@@ -36,7 +37,11 @@ jobs:
     #   run-knip: false        # promos (no knip)
     #   postgres-image: "postgres:18"   # fga4postgres wants PG18
     #   test-db-schema: migrate         # migrations carry SQL push can't see
+    #   runner: blacksmith-2vcpu-ubuntu-2404-arm   # ~37% cheaper per minute
 ```
+
+No `push` trigger: PRs are rebased on `main` before merging and Vercel builds
+`main`, so a second full run after the merge mostly repeats the PR's.
 
 ### `deploy-vercel.yml`
 
