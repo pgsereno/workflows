@@ -37,7 +37,8 @@ jobs:
     #   run-knip: false        # promos (no knip)
     #   postgres-image: "postgres:18"   # fga4postgres wants PG18
     #   test-db-schema: migrate         # migrations carry SQL push can't see
-    #   runner: blacksmith-2vcpu-ubuntu-2404-arm   # ~37% cheaper per minute
+    #   runner: blacksmith-2vcpu-ubuntu-2404-arm   # ARM: 37% cheaper per minute, but
+    #   # tests ran 2x slower in Nov 2026 (splitz 166s vs 82s), so it billed about the same
 ```
 
 No `push` trigger: PRs are rebased on `main` before merging and Vercel builds
