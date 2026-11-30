@@ -12,6 +12,10 @@ on:
         description: Node.js version for setup-node.
         type: string
         default: "24"
+      runner:
+        description: Blacksmith runner label.
+        type: string
+        default: "blacksmith"
       build-node-options:
         description: NODE_OPTIONS for the build (heap size etc.).
         type: string
@@ -34,57 +38,15 @@ on:
         type: string
         default: "push"
 
-# Every job carries timeout-minutes, ~10x its slowest recent run (all under
-# 80s): a hung Blacksmith runner bills until GitHub's 6h default kills it.
+# One job on purpose: Blacksmith bills each job rounded up to the minute, and
+# four parallel jobs of 8-90s each billed ~5 min per run (plus four installs)
+# for ~2.5 min of work. Every check runs even after an earlier one fails, so
+# a run still reports all failures at once.
 jobs:
-  secrets-scan:
-    name: Secrets Scan
-    runs-on: blacksmith
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      # gitleaks-action requires a paid license for org repos; the binary is
-      # free. Pinned, no :latest drift. Same history scan the lefthook hook runs.
-      - name: Gitleaks (full history)
-        env:
-          GITLEAKS_VERSION: 8.30.1
-        run: |
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz gitleaks
-          ./gitleaks git --redact -v .
-
-  static-checks:
-    name: Static Checks
-    runs-on: blacksmith
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6.0.9
-      - uses: actions/setup-node@v6
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      # useblacksmith/cache is archived — Blacksmith now accelerates the upstream
-      # actions/cache transparently on its runners (no code change, just faster).
-      # actions/cache@v6 also runs on node24 (no deprecation warning).
-      - name: Restore Turbo cache
-        uses: actions/cache@v6
-        with:
-          path: .turbo
-          key: turbo-static-${{ github.sha }}
-          restore-keys: |
-            turbo-static-
-      - run: pnpm lint
-      - run: pnpm format:check
-      - run: pnpm exec turbo run type-check --cache-dir=.turbo
-      - run: pnpm exec turbo run knip --cache-dir=.turbo
-
-  test:
-    name: Test
-    runs-on: blacksmith
+  ci:
+    name: CI
+    runs-on: ${{ inputs.runner }}
+    # ~5x the slowest recent run: a hung runner bills until GitHub's 6h default.
     timeout-minutes: 15
     services:
       postgres:
@@ -106,79 +68,88 @@ jobs:
       SKIP_ENV_VALIDATION: true
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # gitleaks-action requires a paid license for org repos; the binary is
+      # free. Pinned, no :latest drift. Same history scan the lefthook hook runs.
+      - name: Gitleaks (full history)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_ARCH: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${GITLEAKS_ARCH}.tar.gz" | tar -xz gitleaks
+          ./gitleaks git --redact -v .
+          rm gitleaks
+
       - uses: pnpm/action-setup@v6.0.9
+        if: ${{ !cancelled() }}
       - uses: actions/setup-node@v6
+        if: ${{ !cancelled() }}
         with:
           node-version: ${{ inputs.node-version }}
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - id: install
+        if: ${{ !cancelled() }}
+        run: pnpm install --frozen-lockfile
+
+      # Blacksmith accelerates the upstream actions/cache transparently.
+      - name: Restore Turbo cache
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: actions/cache@v6
+        with:
+          path: .turbo
+          key: turbo-${{ github.sha }}
+          restore-keys: |
+            turbo-
+
+      - name: Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm lint
+      - name: Format
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm format:check
+      - name: Type-check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm exec turbo run type-check --cache-dir=.turbo
+      - name: Knip
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm exec turbo run knip --cache-dir=.turbo
 
       - name: Create test database and extensions
+        id: testdb
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         env:
           DB_EXTENSIONS: ${{ inputs.db-extensions }}
+          TEST_DB_SCHEMA: ${{ inputs.test-db-schema }}
         run: |
           PGPASSWORD=dev psql -h localhost -p 5435 -U dev -d app -c "CREATE DATABASE app_test OWNER dev;"
           for ext in $DB_EXTENSIONS; do
             PGPASSWORD=dev psql -h localhost -p 5435 -U dev -d app -c "CREATE EXTENSION IF NOT EXISTS $ext;"
             PGPASSWORD=dev psql -h localhost -p 5435 -U dev -d app_test -c "CREATE EXTENSION IF NOT EXISTS $ext;"
           done
-
-      - name: Apply schema to test database
-        env:
-          TEST_DB_SCHEMA: ${{ inputs.test-db-schema }}
-        run: |
           cd packages/db
           if [ "$TEST_DB_SCHEMA" = "migrate" ]; then
-            POSTGRES_URL=postgres://dev:dev@localhost:5435/app_test pnpm exec drizzle-kit migrate
+            POSTGRES_URL=$TEST_DATABASE_URL pnpm exec drizzle-kit migrate
           else
-            POSTGRES_URL=postgres://dev:dev@localhost:5435/app_test pnpm exec drizzle-kit push --force
+            POSTGRES_URL=$TEST_DATABASE_URL pnpm exec drizzle-kit push --force
           fi
-
-      - name: Run tests
+      - name: Test
+        if: ${{ !cancelled() && steps.testdb.outcome == 'success' }}
         run: pnpm test
 
-      - name: Coverage summary
-        if: always()
-        run: |
-          if [ -f apps/web/coverage/coverage-summary.json ]; then
-            STATEMENTS=$(node -e "const c=require('./apps/web/coverage/coverage-summary.json');console.log(c.total.statements.pct)")
-            BRANCHES=$(node -e "const c=require('./apps/web/coverage/coverage-summary.json');console.log(c.total.branches.pct)")
-            FUNCTIONS=$(node -e "const c=require('./apps/web/coverage/coverage-summary.json');console.log(c.total.functions.pct)")
-            LINES=$(node -e "const c=require('./apps/web/coverage/coverage-summary.json');console.log(c.total.lines.pct)")
-            echo "### 📊 Test Coverage" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "| Metric | Coverage |" >> $GITHUB_STEP_SUMMARY
-            echo "|--------|----------|" >> $GITHUB_STEP_SUMMARY
-            echo "| Statements | ${STATEMENTS}% |" >> $GITHUB_STEP_SUMMARY
-            echo "| Branches | ${BRANCHES}% |" >> $GITHUB_STEP_SUMMARY
-            echo "| Functions | ${FUNCTIONS}% |" >> $GITHUB_STEP_SUMMARY
-            echo "| Lines | ${LINES}% |" >> $GITHUB_STEP_SUMMARY
-          fi
-
-  build:
-    name: Build
-    runs-on: blacksmith
-    timeout-minutes: 15
-    env:
-      SKIP_ENV_VALIDATION: true
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6.0.9
-      - uses: actions/setup-node@v6
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      # useblacksmith/cache is archived — Blacksmith now accelerates the upstream
-      # actions/cache transparently on its runners (no code change, just faster).
-      # actions/cache@v6 also runs on node24 (no deprecation warning).
-      - name: Restore Turbo cache
-        uses: actions/cache@v6
-        with:
-          path: .turbo
-          key: turbo-build-${{ github.sha }}
-          restore-keys: |
-            turbo-build-
-      - run: pnpm exec turbo run build --cache-dir=.turbo
+      - name: Build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm exec turbo run build --cache-dir=.turbo
         env:
           NODE_OPTIONS: ${{ inputs.build-node-options }}
+
+      - name: Coverage summary
+        if: ${{ !cancelled() && hashFiles('apps/web/coverage/coverage-summary.json') != '' }}
+        run: |
+          node -e '
+            const t = require("./apps/web/coverage/coverage-summary.json").total;
+            const rows = ["statements", "branches", "functions", "lines"]
+              .map((k) => `| ${k[0].toUpperCase()}${k.slice(1)} | ${t[k].pct}% |`);
+            console.log(["### 📊 Test Coverage", "", "| Metric | Coverage |", "|--------|----------|", ...rows].join("\n"));
+          ' >> "$GITHUB_STEP_SUMMARY"
