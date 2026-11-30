@@ -38,15 +38,10 @@ on:
         type: string
         default: "push"
 
-# One job on purpose: Blacksmith bills each job rounded up to the minute, and
-# four parallel jobs of 8-90s each billed ~5 min per run (plus four installs)
-# for ~2.5 min of work. Every check runs even after an earlier one fails, so
-# a run still reports all failures at once.
 jobs:
   ci:
     name: CI
     runs-on: ${{ inputs.runner }}
-    # ~5x the slowest recent run: a hung runner bills until GitHub's 6h default.
     timeout-minutes: 15
     services:
       postgres:
@@ -71,8 +66,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # gitleaks-action requires a paid license for org repos; the binary is
-      # free. Pinned, no :latest drift. Same history scan the lefthook hook runs.
+      # gitleaks-action requires a paid license for org repos; the binary is free.
       - name: Gitleaks (full history)
         env:
           GITLEAKS_VERSION: 8.30.1
@@ -93,7 +87,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: pnpm install --frozen-lockfile
 
-      # Blacksmith accelerates the upstream actions/cache transparently.
       - name: Restore Turbo cache
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         uses: actions/cache@v6
