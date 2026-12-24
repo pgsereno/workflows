@@ -37,6 +37,12 @@ on:
           SQL the schema files don't describe (functions, triggers, extensions).
         type: string
         default: "push"
+    secrets:
+      PACKAGES_TOKEN:
+        description: >-
+          Classic personal access token with read:packages, for repositories
+          that install private @pgsereno/* packages from GitHub Packages.
+        required: false
 
 jobs:
   ci:
@@ -83,6 +89,14 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           cache: pnpm
+      - name: Log in to GitHub Packages
+        if: ${{ !cancelled() }}
+        env:
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        run: |
+          if [ -n "$PACKAGES_TOKEN" ]; then
+            pnpm config set //npm.pkg.github.com/:_authToken "$PACKAGES_TOKEN"
+          fi
       - id: install
         if: ${{ !cancelled() }}
         run: pnpm install --frozen-lockfile

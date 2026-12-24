@@ -36,6 +36,9 @@ jobs:
     #   postgres-image: "postgres:18"   # fga4postgres wants PG18
     #   test-db-schema: migrate         # migrations carry SQL push can't see
     #   runner: blacksmith-2vcpu-ubuntu-2404-arm
+    # Only for repos that install private @pgsereno/* packages from GitHub Packages:
+    # secrets:
+    #   PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}   # classic PAT, read:packages
 ```
 
 ### `deploy-vercel.yml`
